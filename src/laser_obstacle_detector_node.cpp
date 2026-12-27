@@ -1,5 +1,6 @@
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_components/register_node_macro.hpp>
+#include <nav_msgs/msg/occupancy_grid.hpp>
 #include <sensor_msgs/msg/laser_scan.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <derived_object_msgs/msg/object.hpp>
@@ -27,7 +28,10 @@
 #include <cstring>
 #include <memory>
 #include <algorithm>
+#include <optional>
+#include <stdexcept>
 
+#include "autodriver_laser_object_segmentation/footprint_tracker.hpp"
 #include "autodriver_laser_object_segmentation/laser_obstacle_detector_core.hpp"
 
 namespace autodriver_laser_object_segmentation
@@ -39,6 +43,9 @@ public:
     // Nominal thickness (m) given to LINE/CORNER shape primitives, which have no fitted
     // width. Sized around the sensor's range noise; `polygon` remains authoritative.
     static constexpr double LINE_THICKNESS = 0.05;
+    // Footprint tracker: scans without a transform at their stamp are skipped for this long (s),
+    // the time after which its tracks expire anyway.
+    static constexpr double MAX_POSE_OUTAGE = 1.0;
 
     explicit LaserObstacleDetectorNode(const rclcpp::NodeOptions& options)
         : Node("laser_obstacle_detector", options)
@@ -89,6 +96,14 @@ public:
         declare_parameter("publish_unconfirmed", true);
         declare_parameter("tf_fallback_to_latest", true);
         declare_parameter("tf_latest_max_delay", 2.0, fr(0.0, 10.0, 0.05));
+        rcl_interfaces::msg::ParameterDescriptor fixed;
+        fixed.read_only = true;
+        fixed.description = "centroid or footprint";
+        std::string tracker = declare_parameter("tracker", "centroid", fixed);
+        fixed.description = "Occupancy grid of known walls (footprint tracker); empty = none";
+        std::string map_topic = declare_parameter("map_topic", "map", fixed);
+        declare_parameter("sweep_time", 0.0, fr(0.0, 1.0, 0.001));
+        declare_parameter("sweep_first_beam_deg", 0.0, fr(-180.0, 180.0, 0.1));
         declare_parameter("enable_tracking", true);
         declare_parameter("publish_object_array", true);
 
@@ -131,6 +146,23 @@ public:
         scan_sub_ = create_subscription<sensor_msgs::msg::LaserScan>(
             "scan", rclcpp::SensorDataQoS(), std::bind(&LaserObstacleDetectorNode::scan_callback, this, std::placeholders::_1)
         );
+
+        if (tracker == "footprint")
+        {
+            footprint_tracker_ = std::make_unique<FootprintTracker>();
+            if (!map_topic.empty())
+            {
+                map_sub_ = create_subscription<nav_msgs::msg::OccupancyGrid>(
+                    map_topic, rclcpp::QoS(1).transient_local(),
+                    std::bind(&LaserObstacleDetectorNode::map_callback, this, std::placeholders::_1)
+                );
+            }
+        }
+        else if (tracker != "centroid")
+        {
+            throw std::invalid_argument(
+                "Parameter 'tracker' must be 'centroid' or 'footprint', not '" + tracker + "'");
+        }
 
         // Publishers
         obstacles_pub_ = create_publisher<derived_object_msgs::msg::ObjectArray>("obstacles", 10);
@@ -238,6 +270,138 @@ private:
         return false;
     }
 
+    static Pose2D pose_2d(const geometry_msgs::msg::TransformStamped& trans)
+    {
+        const auto& t = trans.transform.translation;
+        const auto& q = trans.transform.rotation;
+        return {t.x, t.y, std::atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))};
+    }
+
+    void map_callback(const nav_msgs::msg::OccupancyGrid::SharedPtr msg)
+    {
+        const auto& p = msg->info.origin.position;
+        const auto& q = msg->info.origin.orientation;
+        double yaw = std::atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z));
+        wall_map_ = std::make_unique<WallMap>(
+            msg->data, msg->info.width, msg->info.height, msg->info.resolution, Pose2D{p.x, p.y, yaw});
+        map_frame_ = msg->header.frame_id;
+    }
+
+    // Sensor poses across the sweep that starts at stamp. first_pose is the one at stamp;
+    // without transforms up to the end of the sweep it is used throughout.
+    std::vector<Pose2D> lookup_sweep_poses(
+        const std::string& frame, const std::string& source_frame,
+        const rclcpp::Time& stamp, const Pose2D& first_pose)
+    {
+        constexpr int n = FootprintTracker::NUM_SWEEP_POSES;
+        std::vector<Pose2D> poses(n, first_pose);
+        double sweep_time = get_parameter("sweep_time").as_double();
+        if (sweep_time <= 0.0) return poses;
+        try
+        {
+            // The last one first: once it is there, so are the others.
+            for (int k = n - 1; k >= 0; --k)
+            {
+                poses[k] = pose_2d(tf_buffer_->lookupTransform(
+                    frame, source_frame, stamp + rclcpp::Duration::from_seconds(sweep_time * k / (n - 1)),
+                    rclcpp::Duration::from_seconds(k == n - 1 ? 0.3 : 0.0)));
+            }
+            return poses;
+        }
+        catch (const tf2::TransformException& ex)
+        {
+            RCLCPP_WARN_THROTTLE(
+                get_logger(), *get_clock(), 5000,
+                "No transforms for the whole sweep, scan not corrected for sensor motion: %s", ex.what());
+            return std::vector<Pose2D>(n, first_pose);
+        }
+    }
+
+    // Pose of frame in the map at stamp, or the latest one if there is none for that time yet.
+    // Returns false without any (then walls are not removed).
+    bool lookup_map_pose(const std::string& frame, const rclcpp::Time& stamp, Pose2D& pose)
+    {
+        if (!map_sub_) return false;
+        if (!wall_map_)
+        {
+            RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+                                 "No map received yet, tracking without it.");
+            return false;
+        }
+        try
+        {
+            pose = pose_2d(tf_buffer_->lookupTransform(map_frame_, frame, stamp));
+            return true;
+        }
+        catch (const tf2::TransformException&)
+        {
+        }
+        try
+        {
+            pose = pose_2d(tf_buffer_->lookupTransform(map_frame_, frame, tf2::TimePointZero));
+            return true;
+        }
+        catch (const tf2::TransformException& ex)
+        {
+            RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+                                 "No transform to the map, tracking without it: %s", ex.what());
+            return false;
+        }
+    }
+
+    // Run the footprint tracker on a scan. sensor_pose: empty = sensor frame; pose_is_exact: it
+    // is the pose at stamp, not an older one. Returns false if the scan is skipped.
+    bool track_footprints(
+        const sensor_msgs::msg::LaserScan& msg, const rclcpp::Time& stamp,
+        const std::string& frame, const std::vector<double>& sensor_pose, bool pose_is_exact,
+        std::vector<Track>& tracks, std::vector<std::vector<Point2D>>& clusters)
+    {
+        if (msg.angle_increment <= 0.0f)
+        {
+            RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 5000,
+                                  "The footprint tracker needs scans with a positive angle_increment.");
+            return false;
+        }
+        if (pose_is_exact)
+        {
+            last_exact_pose_ = stamp;
+        }
+        else if (last_exact_pose_ && footprint_frame_ == get_parameter("tracking_frame").as_string())
+        {
+            double outage = (stamp - *last_exact_pose_).seconds();
+            if (outage >= 0.0 && outage <= MAX_POSE_OUTAGE)
+            {
+                RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+                                     "No transform at the time of the scan, scan skipped.");
+                return false;
+            }
+        }
+        FootprintTracker& tracker = *footprint_tracker_;
+        tracker.min_range = get_parameter("min_range").as_double();
+        tracker.max_range = get_parameter("max_range").as_double();
+        tracker.min_track_age = get_parameter("min_track_age").as_int();
+        tracker.sweep_first_beam = get_parameter("sweep_first_beam_deg").as_double() * M_PI / 180.0;
+        if (frame != footprint_frame_)
+        {
+            tracker.reset();
+            footprint_frame_ = frame;
+        }
+        std::vector<Pose2D> poses(FootprintTracker::NUM_SWEEP_POSES);
+        Pose2D map_pose;
+        bool use_map = false;
+        if (sensor_pose.size() == 3)
+        {
+            Pose2D pose{sensor_pose[0], sensor_pose[1], sensor_pose[2]};
+            poses.assign(poses.size(), pose);
+            if (pose_is_exact) poses = lookup_sweep_poses(frame, msg.header.frame_id, stamp, pose);
+            use_map = lookup_map_pose(frame, stamp, map_pose);
+        }
+        std::tie(tracks, clusters) = tracker.process(
+            msg.ranges, msg.angle_min, msg.angle_increment, stamp.seconds(),
+            poses, use_map ? wall_map_.get() : nullptr, map_pose);
+        return true;
+    }
+
     void scan_callback(const sensor_msgs::msg::LaserScan::SharedPtr msg)
     {
         // Update dt dynamically
@@ -258,6 +422,7 @@ private:
 
         // Look up transform for ego-motion-aware tracking
         std::vector<double> sensor_pose;
+        bool pose_is_exact = false;
         std::string tracking_frame = get_parameter("tracking_frame").as_string();
         std::string out_frame_id = msg->header.frame_id;
 
@@ -281,6 +446,7 @@ private:
                 double yaw = std::atan2(siny_cosp, cosy_cosp);
 
                 sensor_pose = {tx, ty, yaw};
+                pose_is_exact = trans.header.stamp == msg->header.stamp;
                 out_frame_id = tracking_frame;
             }
         }
@@ -312,15 +478,30 @@ private:
         bool enable_tracking = get_parameter("enable_tracking").as_bool();
         bool publish_object_array = get_parameter("publish_object_array").as_bool();
 
-        // Core processing
-        auto [active_tracks, detections, clusters] = core_->process(
-            msg->ranges,
-            msg->angle_min,
-            msg->angle_increment,
-            dt,
-            sensor_pose,
-            enable_tracking
-        );
+        // Core processing, or the footprint tracker in its place
+        bool use_footprints = footprint_tracker_ && enable_tracking;
+        std::vector<Track> active_tracks;
+        std::vector<Detection> detections;
+        std::vector<std::vector<Point2D>> clusters;
+        if (use_footprints)
+        {
+            if (!track_footprints(*msg, current_stamp, out_frame_id, sensor_pose, pose_is_exact,
+                                  active_tracks, clusters))
+            {
+                return;
+            }
+        }
+        else
+        {
+            std::tie(active_tracks, detections, clusters) = core_->process(
+                msg->ranges,
+                msg->angle_min,
+                msg->angle_increment,
+                dt,
+                sensor_pose,
+                enable_tracking
+            );
+        }
 
         bool publish_unconfirmed = get_parameter("publish_unconfirmed").as_bool();
         std::vector<Track> tracks_to_publish;
@@ -435,10 +616,11 @@ private:
             obstacles_pub_->publish(obj_array);
         }
 
-        // 2. Publish Debug Clusters PointCloud2 (debug pointcloud stays in the sensor frame)
+        // 2. Publish Debug Clusters PointCloud2 (sensor frame; the footprint tracker's points
+        // are in the output frame)
         if (publish_pc_ && !clusters.empty())
         {
-            auto pc_msg = make_color_pc2(msg->header, clusters);
+            auto pc_msg = make_color_pc2(use_footprints ? out_header : msg->header, clusters);
             pc_pub_->publish(pc_msg);
         }
 
@@ -866,12 +1048,18 @@ private:
     }
 
     std::unique_ptr<LaserObstacleDetectorCore> core_;
+    std::unique_ptr<FootprintTracker> footprint_tracker_; // null: tracker is "centroid"
+    std::string footprint_frame_;
+    std::optional<rclcpp::Time> last_exact_pose_;
+    std::unique_ptr<WallMap> wall_map_;
+    std::string map_frame_;
     rclcpp::Time last_stamp_;
     std::shared_ptr<tf2_ros::Buffer> tf_buffer_;
     std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
     
     // Subscriptions
     rclcpp::Subscription<sensor_msgs::msg::LaserScan>::SharedPtr scan_sub_;
+    rclcpp::Subscription<nav_msgs::msg::OccupancyGrid>::SharedPtr map_sub_;
 
     // Publishers
     rclcpp::Publisher<derived_object_msgs::msg::ObjectArray>::SharedPtr obstacles_pub_;

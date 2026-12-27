@@ -20,6 +20,24 @@ It contains a dual-language implementation with mirror algorithms in both C++ an
 4. **Frame transform:** When a sensor pose is available (from a TF lookup `tracking_frame → scan frame`), detections are transformed from the sensor frame into the **tracking frame** before tracking, so ego-motion is removed and static obstacles report near-zero velocity. Without TF, the package falls back to tracking in the sensor frame.
 5. **Multi-Target Tracking:** Associates detections to tracks using a **constant-velocity Kalman Filter** with gating and selectable data association — **Hungarian** (`scipy.optimize.linear_sum_assignment`, globally optimal, default) or **greedy** nearest-neighbor. The real inter-scan `dt` is derived from message timestamps. Tracks are initialized, confirmed, and deleted based on observation age; light EMA smoothing (`shape_smoothing_alpha`) stabilizes shape dimensions.
 
+### Footprint tracker (optional)
+
+`tracker: "footprint"` replaces steps 2-5 with a tracker that works on the lidar points instead of fitted shapes. It is off by default.
+
+1. **Motion correction:** each beam is placed in the `tracking_frame` using the sensor pose at the moment it was measured (`sweep_time`, `sweep_first_beam_deg`), so a turning car does not bend the scan.
+2. **Known walls:** points on walls of the occupancy grid (`map_topic`) are left out, unless earlier scans saw that place as empty.
+3. **Association:** each track keeps the points that belong to it, its footprint. New points go to the nearest footprint; groups of points that belong to none start a new track.
+4. **Static or moving:** an object is static, with exactly zero velocity, until its points enter space that earlier scans saw as empty, or shift steadily while nothing contradicts the shift. The velocity then comes from matching its recent points against each other.
+
+Each object is published as a box (`shape`, `pose`) and a convex hull (`polygon`) around its footprint.
+
+Known limits:
+- It has been tested on recorded drives with standing obstacles and with simulated movers up to 1.6 m/s, not on real movers with measured speeds.
+- An object that drives straight away from the lidar can be reported as static for a while, because it moves through space it hides itself.
+- An object that starts moving within about 30 cm of a standing one shares its track, and the two are not separated later: they stay one object with a box around both and a wrong velocity.
+- Without a map it is weaker: walls become tracks, more movers are missed, and the hull around a room corner also covers the free space inside the corner.
+- It needs transforms that keep up with the scans: a scan is processed once the transform at its stamp + `sweep_time` has arrived. Without a transform at the scan's stamp the scan is skipped (no output). After 1 s of that it goes on like the default tracker, with the latest transform or in the scan frame, and speeds are then unreliable while the car drives.
+
 ---
 
 ## ROS 2 Topics
@@ -29,6 +47,8 @@ It contains a dual-language implementation with mirror algorithms in both C++ an
   * Raw 2D LiDAR range data.
 * **`/tf`, `/tf_static`** ([`tf2_msgs/msg/TFMessage`](https://docs.ros.org/en/humble/p/tf2_msgs/interfaces/msg/TFMessage.html))
   * Used to look up `tracking_frame → scan frame` for ego-motion-aware tracking. Optional: if unavailable, tracking falls back to the sensor frame.
+* **`map`** ([`nav_msgs/msg/OccupancyGrid`](https://docs.ros.org/en/humble/p/nav_msgs/interfaces/msg/OccupancyGrid.html)) *[Footprint tracker only]*
+  * Known walls. The topic name is set by `map_topic`. Also needs a transform from the grid's frame to `tracking_frame` (e.g. from AMCL). Without either, the tracker runs without a map and logs a throttled warning.
 
 ### Publications
 * **`obstacles`** ([`derived_object_msgs/msg/ObjectArray`](https://docs.ros.org/en/noetic/api/derived_object_msgs/html/msg/ObjectArray.html))
@@ -61,6 +81,10 @@ Configurable parameters are declared in [config/params.yaml](config/params.yaml)
 | **`max_circle_radius`** | `double` | `1.0` | Max radius (m) to accept as a circle. |
 | **`corner_angle_min_deg`** | `double` | `65.0` | Lower angle bound (deg) for L-shape corner fitting. |
 | **`corner_angle_max_deg`** | `double` | `115.0` | Upper angle bound (deg) for L-shape corner fitting. |
+| **`tracker`** | `string` | `"centroid"` | `centroid`: Kalman filter on fitted shapes. `footprint`: see [Footprint tracker](#footprint-tracker-optional); of this table it uses only `min_range`, `max_range`, `tracking_frame`, `min_track_age`, `publish_*` and the three rows below. Read at startup only. |
+| **`map_topic`** | `string` | `"map"` | Footprint tracker: occupancy grid with the known walls. Empty = no map. Read at startup only. |
+| **`sweep_time`** | `double` | `0.12` | Footprint tracker: time the lidar takes for one full turn (s). The scan stamp is taken as the time of the first beam. Use `0` for scans that are already motion-corrected. |
+| **`sweep_first_beam_deg`** | `double` | `20.0` | Footprint tracker: angle of the first beam in the scan frame (deg); beams follow clockwise. |
 | **`tracking_frame`** | `string` | `"odom"` | Frame for KF tracking and output (poses & velocities). Empty string or TF failure → track in the sensor frame. |
 | **`association_method`** | `string` | `"hungarian"` | Data association: `hungarian` (globally optimal, recommended) or `greedy`. |
 | **`max_association_distance`** | `double` | `0.8` | Kalman Filter gating threshold (m) for tracking data association. |
@@ -90,6 +114,7 @@ Measured on an x86 development host after vectorization of the clustering, shape
 ### C++ Implementation (Core Library)
 * **Execution Latency:** Sub-millisecond (`< 1.0 ms`) on the development host.
 * Designed for low-latency control loops (e.g., Model Predictive Control and Control Barrier Functions) on embedded platforms like NVIDIA Jetson Orin Nano.
+* **Footprint tracker:** median `0.8 ms` and 95th percentile up to `1.7 ms` per scan (x86 CPU time, 625 beams) on recorded drives with a map, `1.5 ms` and up to `2.9 ms` without one. The Python version takes 15 to 50 ms.
 * **Note:** the sub-millisecond figure is measured on x86. Re-measure on the Jetson (ARM) target before relying on it for a specific control-loop budget.
 
 ---

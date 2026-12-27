@@ -62,7 +62,12 @@ python3 -m pytest test/test_laser_obstacle_detector_core.py::TestLaserObstacleDe
 python3 test/profile_latency.py
 ```
 
-Expected result: `14 passed`.
+Expected result: all tests pass and none is skipped. `test_footprint_tracker.py` skips its C++ comparison
+if the library in `~/ros2_ws/install` is missing or older than the footprint tracker. The comparisons in
+`test_laser_obstacle_detector_core.py` pass silently if the library is missing.
+
+If pytest stops with a `PluginValidationError` from `launch_testing` (ROS sourced together with a newer
+pytest), set `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`.
 
 The same tests can be run through colcon:
 
@@ -142,6 +147,22 @@ ros2 launch autodriver_laser_object_segmentation obstacle_detector.launch.py \
   params_file:=/path/to/custom_params.yaml
 ```
 
+### Footprint tracker
+
+Off by default. It needs a map on `map` and a transform from the map frame to `tracking_frame`; a scan's
+first beam and sweep time are set for the YDLIDAR X4 in `config/params.yaml`.
+
+```bash
+ros2 run autodriver_laser_object_segmentation laser_obstacle_detector_node_exe \
+  --ros-args \
+  --params-file ~/ros2_ws/src/autodriver_laser_object_segmentation/config/params.yaml \
+  -p tracker:=footprint
+```
+
+`laser_obstacle_detector.py` takes the same parameters. `No map received yet`, `No transform to the map` or
+`No transforms for the whole sweep` in the log means that the tracker runs without that input;
+`scan skipped` means that localization lags behind the scans.
+
 ---
 
 ## 7. Inspect the output
@@ -153,7 +174,7 @@ ros2 topic echo /obstacles
 # Confirm publishing rate
 ros2 topic hz /obstacles
 
-# Debug topics (sensor frame)
+# Debug topics (debug_clusters is in the sensor frame, with the footprint tracker in tracking_frame)
 ros2 topic echo /debug_clusters   # sensor_msgs/PointCloud2, colored clusters
 ros2 topic echo /debug_markers    # visualization_msgs/MarkerArray
 ```

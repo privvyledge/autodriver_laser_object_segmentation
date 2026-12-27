@@ -26,6 +26,12 @@
     corner_angle_min_deg: 65.0       # Lower angle bound for L-shape corner fitting
     corner_angle_max_deg: 115.0      # Upper angle bound for L-shape corner fitting
     
+    # Tracker choice (read at startup only)
+    tracker: "centroid"              # centroid: Kalman filter on fitted shapes, tuned by "Multi-Target Tracking" below. footprint: tracks the lidar points themselves; of the settings in this file it uses only min_range, max_range, tracking_frame, the tf_* settings, publish_unconfirmed, min_track_age and the three below.
+    map_topic: "map"                 # Footprint tracker: occupancy grid whose walls are left out of tracking. Empty = track without a map (weaker: walls become tracks, and more movers are missed).
+    sweep_time: 0.12                 # Footprint tracker: seconds the lidar takes for one full turn (X4: 0.12), to correct for sensor motion. The scan stamp is the time of the first beam. 0 = no correction; use that for scans that are already corrected.
+    sweep_first_beam_deg: 20.0       # Footprint tracker: angle of the first beam in the scan frame; beams follow clockwise (X4 as mounted on the F1/10 car).
+
     # Multi-Target Tracking
     tracking_frame: "odom"           # Frame for KF tracking + output (poses & velocities)
     tf_fallback_to_latest: true      # If the exact-stamp TF lookup fails (laggy/gappy localization), reuse the latest-available transform instead of dropping straight to the sensor frame. Lets RViz (Fixed Frame = tracking_frame) still render.
