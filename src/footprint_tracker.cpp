@@ -63,6 +63,11 @@ double wrap(double a, double m)
     return r < 0.0 ? r + m : r;
 }
 
+double keep_time(bool moving)
+{
+    return moving ? KEEP_MOVING : KEEP_STATIC;
+}
+
 double median(std::vector<double> v)
 {
     size_t half = v.size() / 2;
@@ -203,6 +208,12 @@ std::pair<std::vector<Track>, std::vector<std::vector<Point2D>>> FootprintTracke
     double dt = last_stamp_ ? std::max(1e-3, stamp - *last_stamp_) : 0.0;
     last_stamp_ = stamp;
 
+    // No track is carried on across a long gap in the scans.
+    footprints_.erase(
+        std::remove_if(footprints_.begin(), footprints_.end(),
+                       [dt](const Footprint& f) { return dt > keep_time(f.moving); }),
+        footprints_.end());
+
     Scan scan = project(ranges, angle_min, angle_increment, stamp, sweep_poses);
     find_free_space(scan);
 
@@ -280,10 +291,10 @@ std::pair<std::vector<Track>, std::vector<std::vector<Point2D>>> FootprintTracke
         mine.push_back(members);
     }
 
-    PastScan past{stamp, scan.pose, std::vector<double>(beams_per_turn_, 0.0)};
+    PastScan past{stamp, scan.pose, angle_min, angle_increment, std::vector<double>(scan.beams_per_turn, 0.0)};
     for (size_t i = 0; i < scan.beams.size(); ++i)
     {
-        past.ranges[scan.beams[i] % beams_per_turn_] = scan.ranges[i];
+        past.ranges[scan.beams[i] % scan.beams_per_turn] = scan.ranges[i];
     }
     past_.push_back(std::move(past));
     while (stamp - past_.front().stamp > LOOK_MAX + 0.2) past_.pop_front();
@@ -294,7 +305,7 @@ std::pair<std::vector<Track>, std::vector<std::vector<Point2D>>> FootprintTracke
     for (size_t k = 0; k < footprints_.size(); ++k)
     {
         Footprint& f = footprints_[k];
-        if (stamp - f.last_seen > (f.moving ? KEEP_MOVING : KEEP_STATIC)) continue;
+        if (stamp - f.last_seen > keep_time(f.moving)) continue;
         tracks.push_back(to_track(f));
         if (!mine[k].empty())
         {
@@ -309,16 +320,8 @@ std::pair<std::vector<Track>, std::vector<std::vector<Point2D>>> FootprintTracke
 
 FootprintTracker::Scan FootprintTracker::project(
     const std::vector<float>& ranges, double angle_min, double angle_increment,
-    double stamp, const std::vector<Pose2D>& sweep_poses)
+    double stamp, const std::vector<Pose2D>& sweep_poses) const
 {
-    if (angle_min != angle_min_ || angle_increment != angle_increment_)
-    {
-        angle_min_ = angle_min;
-        angle_increment_ = angle_increment;
-        beams_per_turn_ = static_cast<int>(std::nearbyint(TWO_PI / angle_increment));
-        past_.clear();
-    }
-
     std::vector<Pose2D> poses = sweep_poses;
     for (size_t k = 1; k < poses.size(); ++k)
     {
@@ -327,6 +330,9 @@ FootprintTracker::Scan FootprintTracker::project(
 
     Scan scan;
     scan.stamp = stamp;
+    scan.angle_min = angle_min;
+    scan.angle_increment = angle_increment;
+    scan.beams_per_turn = static_cast<int>(std::nearbyint(TWO_PI / angle_increment));
     scan.pose = poses[poses.size() / 2];
     for (size_t i = 0; i < ranges.size(); ++i)
     {
@@ -361,16 +367,17 @@ void FootprintTracker::find_free_space(Scan& scan) const
     for (size_t j = 0; j < old.size(); j += stride)
     {
         const PastScan& past = *old[j];
+        int beams_per_turn = static_cast<int>(past.ranges.size());
         for (size_t i = 0; i < n; ++i)
         {
             double dx = scan.points[i].x - past.pose.x, dy = scan.points[i].y - past.pose.y;
             double distance = std::hypot(dx, dy);
             int beam = static_cast<int>(std::nearbyint(
-                (std::atan2(dy, dx) - past.pose.yaw - angle_min_) / angle_increment_));
+                (std::atan2(dy, dx) - past.pose.yaw - past.angle_min) / past.angle_increment));
             double nearest = std::numeric_limits<double>::infinity();
             for (int k = -1; k <= 1; ++k)
             {
-                nearest = std::min(nearest, past.ranges[wrap(beam + k, beams_per_turn_)]);
+                nearest = std::min(nearest, past.ranges[wrap(beam + k, beams_per_turn)]);
             }
             if (nearest <= 0.0) continue; // a beam without return tells nothing
             double margin = FREE_MARGIN + FREE_SLOPE * distance;
@@ -408,10 +415,10 @@ std::vector<std::vector<int>> FootprintTracker::cluster(
         {
             int b = (a + step) % n;
             int i = candidates[a], j = candidates[b];
-            int gap = wrap(scan.beams[j] - scan.beams[i], beams_per_turn_);
+            int gap = wrap(scan.beams[j] - scan.beams[i], scan.beams_per_turn);
             if (gap <= 0 || gap > MAX_BEAM_GAP) continue;
             double limit = std::min(LINK_BASE + LINK_SLOPE * std::min(scan.ranges[i], scan.ranges[j])
-                                    * angle_increment_ * gap, LINK_MAX);
+                                    * scan.angle_increment * gap, LINK_MAX);
             if (std::hypot(scan.points[j].x - scan.points[i].x, scan.points[j].y - scan.points[i].y) < limit)
             {
                 int root = find(b);

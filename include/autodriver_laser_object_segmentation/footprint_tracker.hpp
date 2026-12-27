@@ -97,13 +97,18 @@ private:
     {
         double stamp;
         Pose2D pose;
-        std::vector<double> ranges;  // per beam, 0 = no return
+        double angle_min;
+        double angle_increment;
+        std::vector<double> ranges;  // per beam of a full turn, 0 = no return
     };
 
     // Valid beams of one scan, in beam order.
     struct Scan
     {
         double stamp;
+        double angle_min;
+        double angle_increment;
+        int beams_per_turn;
         Pose2D pose;                 // mid-sweep
         std::vector<Point2D> points; // tracking frame, corrected for sensor motion
         std::vector<int> beams;
@@ -113,7 +118,7 @@ private:
     };
 
     Scan project(const std::vector<float>& ranges, double angle_min, double angle_increment,
-                 double stamp, const std::vector<Pose2D>& sweep_poses);
+                 double stamp, const std::vector<Pose2D>& sweep_poses) const;
     void find_free_space(Scan& scan) const;
     std::vector<std::vector<int>> cluster(const Scan& scan, const std::vector<int>& candidates) const;
     std::vector<int> assign(const Scan& scan, const std::vector<int>& candidates) const;
@@ -127,9 +132,6 @@ private:
     std::vector<Footprint> footprints_;
     std::deque<PastScan> past_;
     std::optional<double> last_stamp_;
-    double angle_min_ = 0.0;
-    double angle_increment_ = 0.0;
-    int beams_per_turn_ = 0;
     uint32_t next_track_id_ = 1;
 };
 

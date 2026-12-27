@@ -175,7 +175,8 @@ class TestFootprintTracker(unittest.TestCase):
         t, ranges, poses = next(simulate(spinning))
 
         def distance_to_wall(tracker):
-            points = tracker.project(ranges, ANGLE_MIN, INCREMENT, poses)[0]
+            _, clusters = tracker.process(ranges, ANGLE_MIN, INCREMENT, t, poses)
+            points = np.concatenate(clusters)
             low, high = ROOM.min(axis=0), ROOM.max(axis=0)
             return np.minimum(np.abs(points - low), np.abs(points - high)).min(axis=1)
         right = distance_to_wall(new_tracker())
@@ -209,6 +210,27 @@ class TestFootprintTracker(unittest.TestCase):
         tracks, _ = tracker.process(ranges, ANGLE_MIN, INCREMENT, t, poses)
         self.assertFalse(any(track.is_confirmed for track in tracks))
         self.assertFalse(used & {track.id for track in tracks})
+
+    def test_tracks_are_not_carried_across_a_gap_in_the_scans(self):
+        mover, velocity = CASES['approaching']
+        tracker = new_tracker()
+        for t, ranges, poses in simulate(DRIVING, mover, velocity, scans=12):
+            tracks, _ = tracker.process(ranges, ANGLE_MIN, INCREMENT, t, poses)
+        self.assertTrue(any(np.hypot(*track.x[2:]) > 0.5 for track in tracks))
+        used = {track.id for track in tracks}
+        tracks, _ = tracker.process(ranges, ANGLE_MIN, INCREMENT, t + 3.0, poses)
+        self.assertFalse(used & {track.id for track in tracks})
+        self.assertTrue(all(tuple(track.x[2:]) == (0.0, 0.0) for track in tracks))
+
+    def test_beam_spacing_may_vary_between_scans(self):
+        mover, velocity = CASES['approaching']
+        tracker = new_tracker()
+        for k, (t, ranges, poses) in enumerate(simulate(DRIVING, mover, velocity, scans=12)):
+            tracks, _ = tracker.process(ranges, ANGLE_MIN, INCREMENT * (1.0 + 1e-6 * k), t, poses)
+        track = track_at(tracks, mover.mean(axis=0) + np.multiply(velocity, t + SWEEP / 2))
+        self.assertLess(np.hypot(*(track.x[2:] - velocity)), 0.2)
+        entered = {f.id: f.entered_free for f in tracker.footprints}
+        self.assertGreater(entered[track.id], 0.35)
 
     def test_empty_scan(self):
         tracker = new_tracker()

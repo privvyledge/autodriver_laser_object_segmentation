@@ -124,9 +124,8 @@ class FootprintTracker:
     def reset(self):
         """Forget all objects and past scans (new tracking frame, or time went backwards)."""
         self.footprints = []
-        self.past = deque()         # (stamp, mid-sweep pose, range per beam)
+        self.past = deque()         # (stamp, mid-sweep pose, range per beam, beam geometry)
         self.last_stamp = None
-        self.beams = None           # (angle_min, angle_increment, beams per turn)
 
     def process(self, ranges, angle_min, angle_increment, stamp, sweep_poses,
                 wall_map=None, map_pose=None):
@@ -141,8 +140,10 @@ class FootprintTracker:
         """
         if self.last_stamp is not None and stamp < self.last_stamp:
             self.reset()
+        # (angle_min, angle_increment, beams per turn) of this scan
+        self.beams = (angle_min, angle_increment, int(round(2.0 * math.pi / angle_increment)))
         points, beams, ranges, pose = self.project(
-            ranges, angle_min, angle_increment, sweep_poses)
+            ranges, sweep_poses)
         near_wall = np.zeros(len(points), dtype=bool)
         if wall_map is not None and map_pose is not None:
             c, s = math.cos(map_pose[2]), math.sin(map_pose[2])
@@ -155,13 +156,10 @@ class FootprintTracker:
                 [c for c in clusters if len(c)])
 
     # ------------------------------------------------------------------ input
-    def project(self, ranges, angle_min, angle_increment, sweep_poses):
+    def project(self, ranges, sweep_poses):
         """Points of the valid beams in the tracking frame, corrected for sensor motion."""
         ranges = np.asarray(ranges, dtype=float)
-        geometry = (angle_min, angle_increment, int(round(2.0 * math.pi / angle_increment)))
-        if geometry != self.beams:
-            self.beams = geometry
-            self.past.clear()
+        angle_min, angle_increment, _ = self.beams
         beams = np.where(np.isfinite(ranges) & (ranges > self.min_range)
                          & (ranges < self.max_range))[0]
         ranges = ranges[beams]
@@ -178,11 +176,10 @@ class FootprintTracker:
     # ------------------------------------------------------------------ evidence
     def free_space_votes(self, points, stamp):
         """Per point: past scans that saw through it, and past scans that could tell."""
-        angle_min, angle_increment, per_turn = self.beams
         seen_through = np.zeros(len(points), dtype=int)
         could_tell = np.zeros(len(points), dtype=int)
         old = [p for p in self.past if self.LOOK_MIN <= stamp - p[0] <= self.LOOK_MAX]
-        for _, (x, y, yaw), scan in old[::max(1, len(old) // self.LOOK_SCANS)]:
+        for _, (x, y, yaw), scan, (angle_min, angle_increment, per_turn) in old[::max(1, len(old) // self.LOOK_SCANS)]:
             dx, dy = points[:, 0] - x, points[:, 1] - y
             distance = np.hypot(dx, dy)
             beam = np.round((np.arctan2(dy, dx) - yaw - angle_min) / angle_increment).astype(int)
@@ -227,6 +224,8 @@ class FootprintTracker:
         """Advance all footprints by one scan. Returns the footprint index of each point, or -1."""
         dt = 0.0 if self.last_stamp is None else max(1e-3, stamp - self.last_stamp)
         self.last_stamp = stamp
+        # No track is carried on across a long gap in the scans.
+        self.footprints = [f for f in self.footprints if dt <= self.keep_time(f)]
         seen_through, could_tell = self.free_space_votes(points, stamp)
         in_free = (seen_through >= 2) & (seen_through >= 0.6 * np.maximum(could_tell, 1))
         informed = could_tell >= 2
@@ -261,15 +260,17 @@ class FootprintTracker:
 
         scan = np.zeros(self.beams[2])
         scan[beams % self.beams[2]] = ranges
-        self.past.append((stamp, pose, scan))
+        self.past.append((stamp, pose, scan, self.beams))
         while stamp - self.past[0][0] > self.LOOK_MAX + 0.2:
             self.past.popleft()
 
-        keep = [stamp - f.last_seen <= (self.KEEP_MOVING if f.moving else self.KEEP_STATIC)
-                for f in self.footprints]
+        keep = [stamp - f.last_seen <= self.keep_time(f) for f in self.footprints]
         new_index = np.append(np.where(keep, np.cumsum(keep) - 1, -1), -1).astype(int)
         self.footprints = [f for f, k in zip(self.footprints, keep) if k]
         return new_index[owner]
+
+    def keep_time(self, f):
+        return self.KEEP_MOVING if f.moving else self.KEEP_STATIC
 
     def assign(self, points, candidates):
         """Nearest footprint inside its gate for each candidate point, else -1."""
