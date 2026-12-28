@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 import rclpy
+from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
+from nav_msgs.msg import OccupancyGrid
 from sensor_msgs.msg import LaserScan, PointCloud2, PointField
 from derived_object_msgs.msg import Object, ObjectArray
 from shape_msgs.msg import SolidPrimitive
@@ -20,6 +22,8 @@ import struct
 import math
 
 from autodriver_laser_object_segmentation.laser_obstacle_detector_core import LaserObstacleDetectorCore
+from autodriver_laser_object_segmentation.footprint_tracker import (
+    NUM_SWEEP_POSES, FootprintTracker, WallMap)
 
 
 def _fr(lo, hi, step, desc=''):
@@ -38,10 +42,20 @@ def _ir(lo, hi, step=1, desc=''):
     )
 
 
+def _pose_2d(trans):
+    """(x, y, yaw) of a TransformStamped."""
+    t, q = trans.transform.translation, trans.transform.rotation
+    yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+    return t.x, t.y, yaw
+
+
 class LaserObstacleDetectorNode(Node):
     # Nominal thickness (m) given to LINE/CORNER shape primitives, which have no fitted
     # width. Sized around the sensor's range noise; `polygon` remains authoritative.
     LINE_THICKNESS = 0.05
+    # Footprint tracker: scans without a transform at their stamp are skipped for this long (s),
+    # the time after which its tracks expire anyway.
+    MAX_POSE_OUTAGE = 1.0
 
     def __init__(self):
         super().__init__('laser_obstacle_detector')
@@ -82,6 +96,12 @@ class LaserObstacleDetectorNode(Node):
         self.declare_parameter('publish_unconfirmed', True)
         self.declare_parameter('tf_fallback_to_latest', True)
         self.declare_parameter('tf_latest_max_delay', 2.0, _fr(0.0, 10.0, 0.05))
+        self.declare_parameter('tracker', 'centroid', ParameterDescriptor(
+            description='centroid or footprint', read_only=True))
+        self.declare_parameter('map_topic', 'map', ParameterDescriptor(
+            description='Occupancy grid of known walls (footprint tracker); empty = none', read_only=True))
+        self.declare_parameter('sweep_time', 0.0, _fr(0.0, 1.0, 0.001))
+        self.declare_parameter('sweep_first_beam_deg', 0.0, _fr(-180.0, 180.0, 0.1))
         
         # Initialize Core
         beta_rad = math.radians(self.get_parameter('beta_incidence_deg').value)
@@ -111,18 +131,35 @@ class LaserObstacleDetectorNode(Node):
             shape_type_hysteresis=self.get_parameter('shape_type_hysteresis').value
         )
         
+        tracker = self.get_parameter('tracker').value
+        if tracker not in ('centroid', 'footprint'):
+            raise ValueError(f"Parameter 'tracker' must be 'centroid' or 'footprint', not '{tracker}'")
+        self.footprint_tracker = FootprintTracker() if tracker == 'footprint' else None
+        self.footprint_frame = None
+        self.last_exact_pose = None  # stamp
+        self.wall_map = None
+        self.map_frame = None
+
         self.last_stamp = None
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
         
         # Subscriptions
-        from rclpy.qos import qos_profile_sensor_data
+        from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
         self.scan_sub = self.create_subscription(
             LaserScan,
             'scan',
             self.scan_callback,
             qos_profile_sensor_data
         )
+        map_topic = self.get_parameter('map_topic').value
+        if self.footprint_tracker is not None and map_topic:
+            self.map_sub = self.create_subscription(
+                OccupancyGrid,
+                map_topic,
+                self.map_callback,
+                QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+            )
         
         # Publishers
         self.obstacles_pub = self.create_publisher(
@@ -245,6 +282,86 @@ class LaserObstacleDetectorNode(Node):
         )
         return None
 
+    def map_callback(self, msg: OccupancyGrid):
+        o = msg.info.origin
+        yaw = math.atan2(2.0 * (o.orientation.w * o.orientation.z + o.orientation.x * o.orientation.y),
+                         1.0 - 2.0 * (o.orientation.y ** 2 + o.orientation.z ** 2))
+        self.wall_map = WallMap(msg.data, msg.info.width, msg.info.height, msg.info.resolution,
+                                (o.position.x, o.position.y, yaw))
+        self.map_frame = msg.header.frame_id
+
+    def _lookup_sweep_poses(self, frame, source_frame, stamp, first_pose):
+        """Sensor poses across the sweep that starts at stamp. first_pose is the one at stamp;
+        without transforms up to the end of the sweep it is used throughout."""
+        sweep_time = self.get_parameter('sweep_time').value
+        if sweep_time <= 0.0:
+            return [first_pose] * NUM_SWEEP_POSES
+        times = [stamp + rclpy.duration.Duration(seconds=sweep_time * k / (NUM_SWEEP_POSES - 1))
+                 for k in range(NUM_SWEEP_POSES)]
+        try:
+            # The last one first: once it is there, so are the others.
+            last = self.tf_buffer.lookup_transform(
+                frame, source_frame, times[-1], timeout=rclpy.duration.Duration(seconds=0.3))
+            poses = [self.tf_buffer.lookup_transform(frame, source_frame, t) for t in times[:-1]]
+            return [_pose_2d(t) for t in poses + [last]]
+        except Exception as e:
+            self.get_logger().warning(
+                f"No transforms for the whole sweep, scan not corrected for sensor motion: {e}",
+                throttle_duration_sec=5.0)
+            return [first_pose] * NUM_SWEEP_POSES
+
+    def _lookup_map_pose(self, frame, stamp):
+        """Pose of frame in the map at stamp, or the latest one if there is none for that time yet.
+        None without any (then walls are not removed)."""
+        if not self.get_parameter('map_topic').value:
+            return None
+        if self.wall_map is None:
+            self.get_logger().warning('No map received yet, tracking without it.',
+                                      throttle_duration_sec=5.0)
+            return None
+        try:
+            return _pose_2d(self.tf_buffer.lookup_transform(self.map_frame, frame, stamp))
+        except Exception:
+            pass
+        try:
+            return _pose_2d(self.tf_buffer.lookup_transform(self.map_frame, frame, rclpy.time.Time()))
+        except Exception as e:
+            self.get_logger().warning(f"No transform to the map, tracking without it: {e}",
+                                      throttle_duration_sec=5.0)
+            return None
+
+    def track_footprints(self, msg, stamp, frame, sensor_pose, pose_is_exact):
+        """
+        Run the footprint tracker on a scan. sensor_pose: None = sensor frame; pose_is_exact:
+        it is the pose at stamp, not an older one. Returns None if the scan is skipped.
+        """
+        if msg.angle_increment <= 0.0:
+            self.get_logger().error('The footprint tracker needs scans with a positive angle_increment.',
+                                    throttle_duration_sec=5.0)
+            return None
+        if pose_is_exact:
+            self.last_exact_pose = stamp
+        elif self.last_exact_pose is not None \
+                and self.footprint_frame == self.get_parameter('tracking_frame').value \
+                and 0.0 <= (stamp - self.last_exact_pose).nanoseconds / 1e9 <= self.MAX_POSE_OUTAGE:
+            self.get_logger().warning('No transform at the time of the scan, scan skipped.',
+                                      throttle_duration_sec=5.0)
+            return None
+        tracker = self.footprint_tracker
+        tracker.min_range = self.get_parameter('min_range').value
+        tracker.max_range = self.get_parameter('max_range').value
+        tracker.min_track_age = self.get_parameter('min_track_age').value
+        tracker.sweep_first_beam = math.radians(self.get_parameter('sweep_first_beam_deg').value)
+        if frame != self.footprint_frame:
+            tracker.reset()
+            self.footprint_frame = frame
+        poses = [sensor_pose or (0.0, 0.0, 0.0)] * NUM_SWEEP_POSES
+        if pose_is_exact:
+            poses = self._lookup_sweep_poses(frame, msg.header.frame_id, stamp, sensor_pose)
+        map_pose = self._lookup_map_pose(frame, stamp) if sensor_pose is not None else None
+        return tracker.process(msg.ranges, msg.angle_min, msg.angle_increment,
+                               stamp.nanoseconds / 1e9, poses, self.wall_map, map_pose)
+
     def scan_callback(self, msg: LaserScan):
         # Calculate dynamic dt
         dt = self.core.dt
@@ -260,6 +377,7 @@ class LaserObstacleDetectorNode(Node):
         
         # Look up transform for ego-motion-aware tracking
         sensor_pose = None
+        pose_is_exact = False
         tracking_frame = self.get_parameter('tracking_frame').value
         out_frame_id = msg.header.frame_id
         
@@ -282,6 +400,7 @@ class LaserObstacleDetectorNode(Node):
                 yaw = math.atan2(siny_cosp, cosy_cosp)
 
                 sensor_pose = (tx, ty, yaw)
+                pose_is_exact = trans.header.stamp == msg.header.stamp
                 out_frame_id = tracking_frame
 
         # Update core parameters dynamically (if updated via dynamic reconfigure / parameters)
@@ -312,17 +431,26 @@ class LaserObstacleDetectorNode(Node):
         publish_object_array = self.get_parameter('publish_object_array').value
         publish_obstacle_array = self.get_parameter('publish_obstacle_array').value
 
-        # Process scan
-        active_tracks, detections, clusters = self.core.process(
-            msg.ranges,
-            msg.angle_min,
-            msg.angle_increment,
-            dt=dt,
-            sensor_pose=sensor_pose,
-            enable_tracking=enable_tracking
-        )
-        
         out_header = Header(stamp=msg.header.stamp, frame_id=out_frame_id)
+        use_footprints = self.footprint_tracker is not None and enable_tracking
+
+        # Process scan. The footprint tracker replaces the tracks; per-frame detections still
+        # come from the core.
+        if not use_footprints or publish_obstacle_array:
+            active_tracks, detections, clusters = self.core.process(
+                msg.ranges,
+                msg.angle_min,
+                msg.angle_increment,
+                dt=dt,
+                sensor_pose=sensor_pose,
+                enable_tracking=enable_tracking and not use_footprints
+            )
+        if use_footprints:
+            result = self.track_footprints(
+                msg, current_stamp, out_frame_id, sensor_pose, pose_is_exact)
+            if result is None:
+                return
+            active_tracks, clusters = result
         
         # Select which tracks to visualize/publish. Defined unconditionally so the
         # debug-marker path is safe even when tracking is disabled (active_tracks is
@@ -412,9 +540,10 @@ class LaserObstacleDetectorNode(Node):
                     self.get_logger().warning("nav2_dynamic_msgs not available; nav2 ObstacleArray output disabled")
                     self._nav2_warned = True
         
-        # 2. Publish Debug PointCloud (debug pointcloud stays in the sensor frame)
+        # 2. Publish Debug PointCloud (sensor frame; the footprint tracker's points are in the
+        # output frame)
         if self.publish_pc and len(clusters) > 0:
-            pc_msg = self.make_color_pc2(msg.header, clusters)
+            pc_msg = self.make_color_pc2(out_header if use_footprints else msg.header, clusters)
             self.pc_pub.publish(pc_msg)
             
         # 3. Publish Debug Markers. With tracking on, markers come from tracks; with tracking
@@ -670,8 +799,11 @@ class LaserObstacleDetectorNode(Node):
 def main(args=None):
     rclpy.init(args=args)
     node = LaserObstacleDetectorNode()
+    # The footprint tracker waits for transforms up to the end of the sweep, so they must be
+    # received while the scan callback runs.
+    executor = MultiThreadedExecutor() if node.footprint_tracker is not None else None
     try:
-        rclpy.spin(node)
+        rclpy.spin(node, executor)
     except KeyboardInterrupt:
         pass
     finally:
